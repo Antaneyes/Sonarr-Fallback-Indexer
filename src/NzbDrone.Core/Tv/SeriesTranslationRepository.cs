@@ -9,6 +9,7 @@ namespace NzbDrone.Core.Tv
     {
         SeriesTranslation FindBySeriesIdAndLanguage(int seriesId, string language);
         List<SeriesTranslation> FindBySeriesIdsAndLanguage(IEnumerable<int> seriesIds, string language);
+        void DeleteBySeriesIds(IEnumerable<int> seriesIds);
     }
 
     public class SeriesTranslationRepository : BasicRepository<SeriesTranslation>, ISeriesTranslationRepository
@@ -20,7 +21,10 @@ namespace NzbDrone.Core.Tv
 
         public SeriesTranslation FindBySeriesIdAndLanguage(int seriesId, string language)
         {
-            return Query(t => t.SeriesId == seriesId && t.Language == language).SingleOrDefault();
+            return Query(t => t.SeriesId == seriesId && t.Language == language)
+                .OrderByDescending(t => t.LastUpdated)
+                .ThenByDescending(t => t.Id)
+                .FirstOrDefault();
         }
 
         public List<SeriesTranslation> FindBySeriesIdsAndLanguage(IEnumerable<int> seriesIds, string language)
@@ -33,6 +37,16 @@ namespace NzbDrone.Core.Tv
             }
 
             return Query(t => ids.Contains(t.SeriesId) && t.Language == language).ToList();
+        }
+
+        public void DeleteBySeriesIds(IEnumerable<int> seriesIds)
+        {
+            var ids = seriesIds.Distinct().ToList();
+
+            if (ids.Any())
+            {
+                Delete(t => ids.Contains(t.SeriesId));
+            }
         }
     }
 }
