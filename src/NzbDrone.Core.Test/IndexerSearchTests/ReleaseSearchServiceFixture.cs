@@ -7,11 +7,16 @@ using FizzWare.NBuilder;
 using FluentAssertions;
 using Moq;
 using NUnit.Framework;
+using NzbDrone.Core.CustomFormats;
 using NzbDrone.Core.DataAugmentation.Scene;
+using NzbDrone.Core.Datastore;
 using NzbDrone.Core.DecisionEngine;
 using NzbDrone.Core.Indexers;
 using NzbDrone.Core.IndexerSearch;
 using NzbDrone.Core.IndexerSearch.Definitions;
+using NzbDrone.Core.Parser.Model;
+using NzbDrone.Core.Profiles;
+using NzbDrone.Core.Profiles.Qualities;
 using NzbDrone.Core.Test.Framework;
 using NzbDrone.Core.Tv;
 
@@ -649,6 +654,161 @@ namespace NzbDrone.Core.Test.IndexerSearchTests
             allCriteria.Last().Should().BeOfType<SingleEpisodeSearchCriteria>();
             allCriteria.Last().As<SingleEpisodeSearchCriteria>().SeasonNumber.Should().Be(2);
             allCriteria.Last().As<SingleEpisodeSearchCriteria>().EpisodeNumber.Should().Be(3);
+        }
+
+        [Test]
+        public async Task Fallback_ShouldNotRun_WhenNormalIndexerReturnsCleanApprovedResult()
+        {
+            WithEpisodes();
+
+            var fallbackIndexer = new Mock<IIndexer>();
+            fallbackIndexer.SetupGet(s => s.Definition).Returns(new IndexerDefinition { Id = 2, IsFallback = true });
+            fallbackIndexer.SetupGet(s => s.SupportsSearch).Returns(true);
+            fallbackIndexer.Setup(v => v.Fetch(It.IsAny<SingleEpisodeSearchCriteria>()))
+                .Returns(Task.FromResult<IList<ReleaseInfo>>(new List<ReleaseInfo>()));
+
+            Mocker.GetMock<IIndexerFactory>()
+                .Setup(s => s.AutomaticSearchEnabled(true))
+                .Returns(new List<IIndexer> { _mockIndexer.Object, fallbackIndexer.Object });
+
+            var spanishFormat = new CustomFormat("Idioma - Español") { Id = 1 };
+            var noRemuxFormat = new CustomFormat("noremux") { Id = 2 };
+
+            _xemSeries.QualityProfile = new LazyLoaded<QualityProfile>(new QualityProfile
+            {
+                FormatItems = new List<ProfileFormatItem>
+                {
+                    new ProfileFormatItem { Format = spanishFormat, Score = 100 },
+                    new ProfileFormatItem { Format = noRemuxFormat, Score = -3 }
+                }
+            });
+
+            var normalRelease = new ReleaseInfo { Guid = "normal-clean" };
+            _mockIndexer.Setup(v => v.Fetch(It.IsAny<SingleEpisodeSearchCriteria>()))
+                .Returns(Task.FromResult<IList<ReleaseInfo>>(new List<ReleaseInfo> { normalRelease }));
+
+            var cleanDecision = new DownloadDecision(new RemoteEpisode
+            {
+                Series = _xemSeries,
+                Release = normalRelease,
+                CustomFormats = new List<CustomFormat> { spanishFormat },
+                CustomFormatScore = 100
+            });
+
+            Mocker.GetMock<IMakeDownloadDecision>()
+                .Setup(s => s.GetSearchDecision(It.IsAny<List<ReleaseInfo>>(), It.IsAny<SearchCriteriaBase>()))
+                .Returns(new List<DownloadDecision> { cleanDecision });
+
+            await Subject.EpisodeSearch(_xemEpisodes.First(), true, false, false);
+
+            fallbackIndexer.Verify(v => v.Fetch(It.IsAny<SingleEpisodeSearchCriteria>()), Times.Never());
+        }
+
+        [Test]
+        public async Task Fallback_ShouldRun_WhenNormalIndexerOnlyReturnsNegativeCustomFormatApprovedResult()
+        {
+            WithEpisodes();
+
+            var fallbackIndexer = new Mock<IIndexer>();
+            fallbackIndexer.SetupGet(s => s.Definition).Returns(new IndexerDefinition { Id = 2, IsFallback = true });
+            fallbackIndexer.SetupGet(s => s.SupportsSearch).Returns(true);
+
+            var normalRelease = new ReleaseInfo { Guid = "normal-remux" };
+            var fallbackRelease = new ReleaseInfo { Guid = "fallback-bdrip" };
+
+            _mockIndexer.Setup(v => v.Fetch(It.IsAny<SingleEpisodeSearchCriteria>()))
+                .Returns(Task.FromResult<IList<ReleaseInfo>>(new List<ReleaseInfo> { normalRelease }));
+            fallbackIndexer.Setup(v => v.Fetch(It.IsAny<SingleEpisodeSearchCriteria>()))
+                .Returns(Task.FromResult<IList<ReleaseInfo>>(new List<ReleaseInfo> { fallbackRelease }));
+
+            Mocker.GetMock<IIndexerFactory>()
+                .Setup(s => s.AutomaticSearchEnabled(true))
+                .Returns(new List<IIndexer> { _mockIndexer.Object, fallbackIndexer.Object });
+
+            var spanishFormat = new CustomFormat("Idioma - Español") { Id = 1 };
+            var noRemuxFormat = new CustomFormat("noremux") { Id = 2 };
+
+            _xemSeries.QualityProfile = new LazyLoaded<QualityProfile>(new QualityProfile
+            {
+                FormatItems = new List<ProfileFormatItem>
+                {
+                    new ProfileFormatItem { Format = spanishFormat, Score = 100 },
+                    new ProfileFormatItem { Format = noRemuxFormat, Score = -3 }
+                }
+            });
+
+            Mocker.GetMock<IMakeDownloadDecision>()
+                .Setup(s => s.GetSearchDecision(It.IsAny<List<ReleaseInfo>>(), It.IsAny<SearchCriteriaBase>()))
+                .Returns<List<ReleaseInfo>, SearchCriteriaBase>((reports, _) => reports.Select(r => new DownloadDecision(new RemoteEpisode
+                {
+                    Series = _xemSeries,
+                    Release = r,
+                    CustomFormats = r.Guid == "normal-remux"
+                        ? new List<CustomFormat> { spanishFormat, noRemuxFormat }
+                        : new List<CustomFormat> { spanishFormat },
+                    CustomFormatScore = r.Guid == "normal-remux" ? 97 : 100
+                })).ToList());
+
+            var decisions = await Subject.EpisodeSearch(_xemEpisodes.First(), true, false, false);
+
+            fallbackIndexer.Verify(v => v.Fetch(It.IsAny<SingleEpisodeSearchCriteria>()), Times.Once());
+            decisions.Should().HaveCount(2);
+        }
+
+        [Test]
+        public async Task Fallback_ShouldNotRun_WhenNormalIndexerReturnsBothNegativeAndCleanApprovedResults()
+        {
+            WithEpisodes();
+
+            var fallbackIndexer = new Mock<IIndexer>();
+            fallbackIndexer.SetupGet(s => s.Definition).Returns(new IndexerDefinition { Id = 2, IsFallback = true });
+            fallbackIndexer.SetupGet(s => s.SupportsSearch).Returns(true);
+            fallbackIndexer.Setup(v => v.Fetch(It.IsAny<SingleEpisodeSearchCriteria>()))
+                .Returns(Task.FromResult<IList<ReleaseInfo>>(new List<ReleaseInfo>()));
+
+            Mocker.GetMock<IIndexerFactory>()
+                .Setup(s => s.AutomaticSearchEnabled(true))
+                .Returns(new List<IIndexer> { _mockIndexer.Object, fallbackIndexer.Object });
+
+            var noRemuxFormat = new CustomFormat("noremux") { Id = 2 };
+
+            _xemSeries.QualityProfile = new LazyLoaded<QualityProfile>(new QualityProfile
+            {
+                FormatItems = new List<ProfileFormatItem>
+                {
+                    new ProfileFormatItem { Format = noRemuxFormat, Score = -3 }
+                }
+            });
+
+            var remuxRelease = new ReleaseInfo { Guid = "normal-remux" };
+            var cleanRelease = new ReleaseInfo { Guid = "normal-bdrip" };
+
+            _mockIndexer.Setup(v => v.Fetch(It.IsAny<SingleEpisodeSearchCriteria>()))
+                .Returns(Task.FromResult<IList<ReleaseInfo>>(new List<ReleaseInfo> { remuxRelease, cleanRelease }));
+
+            Mocker.GetMock<IMakeDownloadDecision>()
+                .Setup(s => s.GetSearchDecision(It.IsAny<List<ReleaseInfo>>(), It.IsAny<SearchCriteriaBase>()))
+                .Returns(new List<DownloadDecision>
+                {
+                    new DownloadDecision(new RemoteEpisode
+                    {
+                        Series = _xemSeries,
+                        Release = remuxRelease,
+                        CustomFormats = new List<CustomFormat> { noRemuxFormat },
+                        CustomFormatScore = -3
+                    }),
+                    new DownloadDecision(new RemoteEpisode
+                    {
+                        Series = _xemSeries,
+                        Release = cleanRelease,
+                        CustomFormats = new List<CustomFormat>(),
+                        CustomFormatScore = 0
+                    })
+                });
+
+            await Subject.EpisodeSearch(_xemEpisodes.First(), true, false, false);
+
+            fallbackIndexer.Verify(v => v.Fetch(It.IsAny<SingleEpisodeSearchCriteria>()), Times.Never());
         }
     }
 }

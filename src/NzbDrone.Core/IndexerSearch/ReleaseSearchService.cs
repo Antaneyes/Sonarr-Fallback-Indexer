@@ -534,10 +534,19 @@ namespace NzbDrone.Core.IndexerSearch
 
             var reports = batch.SelectMany(x => x).ToList();
             var resultsFound = _makeDownloadDecision.GetSearchDecision(reports, criteriaBase).ToList();
+            var hasCleanApprovedResult = resultsFound.Any(d => d.Approved && !HasNegativeCustomFormat(d));
 
-            if (fallbackIndexers.Any() && ((!criteriaBase.InteractiveSearch && !resultsFound.Any(d => d.Approved)) || criteriaBase.IncludeFallback))
+            if (fallbackIndexers.Any() && ((!criteriaBase.InteractiveSearch && !hasCleanApprovedResult) || criteriaBase.IncludeFallback))
             {
-                _logger.ProgressInfo("Searching fallback indexers for {0}. {1} fallback indexers", criteriaBase, fallbackIndexers.Count);
+                if (!criteriaBase.InteractiveSearch && !criteriaBase.IncludeFallback && resultsFound.Any(d => d.Approved))
+                {
+                    _logger.ProgressInfo("Normal indexers only returned approved results with negative custom formats; searching fallback indexers for {0}. {1} fallback indexers", criteriaBase, fallbackIndexers.Count);
+                }
+                else
+                {
+                    _logger.ProgressInfo("Searching fallback indexers for {0}. {1} fallback indexers", criteriaBase, fallbackIndexers.Count);
+                }
+
                 var fallbackTasks = fallbackIndexers.Select(indexer => DispatchIndexer(searchAction, indexer, criteriaBase));
                 reports.AddRange((await Task.WhenAll(fallbackTasks)).SelectMany(x => x));
                 resultsFound = _makeDownloadDecision.GetSearchDecision(reports, criteriaBase).ToList();
@@ -556,6 +565,26 @@ namespace NzbDrone.Core.IndexerSearch
             }
 
             return resultsFound;
+        }
+
+        private static bool HasNegativeCustomFormat(DownloadDecision decision)
+        {
+            var remoteEpisode = decision.RemoteEpisode;
+
+            if (remoteEpisode == null)
+            {
+                return false;
+            }
+
+            var formats = remoteEpisode.CustomFormats;
+            var formatItems = remoteEpisode.Series?.QualityProfile?.Value?.FormatItems;
+
+            if (formats != null && formats.Any() && formatItems != null)
+            {
+                return formatItems.Any(x => x.Score < 0 && x.Format != null && formats.Contains(x.Format));
+            }
+
+            return remoteEpisode.CustomFormatScore < 0;
         }
 
         private async Task<IList<ReleaseInfo>> DispatchIndexer(Func<IIndexer, Task<IList<ReleaseInfo>>> searchAction, IIndexer indexer, SearchCriteriaBase criteriaBase)
